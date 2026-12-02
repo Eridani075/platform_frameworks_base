@@ -15,12 +15,40 @@ package com.android.internal.util.custom;
 public interface IKeyboxProvider {
 
     /**
-     * Checks if a valid keybox is available.
+     * Checks if a valid keybox is available for at least one supported algorithm.
      *
      * @return true if a valid keybox is available, false otherwise
      * @hide
      */
     boolean hasKeybox();
+
+    /**
+     * Checks if a valid EC keybox (private key and certificate chain) is available.
+     *
+     * @return true if an EC keybox is available, false otherwise
+     * @hide
+     */
+    default boolean hasEcKeybox() {
+        String key = getEcPrivateKey();
+        String[] chain = getEcCertificateChain();
+        return key != null && !key.isEmpty()
+                && chain != null && chain.length > 0
+                && chain[0] != null && !chain[0].isEmpty();
+    }
+
+    /**
+     * Checks if a valid RSA keybox (private key and certificate chain) is available.
+     *
+     * @return true if an RSA keybox is available, false otherwise
+     * @hide
+     */
+    default boolean hasRsaKeybox() {
+        String key = getRsaPrivateKey();
+        String[] chain = getRsaCertificateChain();
+        return key != null && !key.isEmpty()
+                && chain != null && chain.length > 0
+                && chain[0] != null && !chain[0].isEmpty();
+    }
 
     /**
      * Retrieves the EC private key.

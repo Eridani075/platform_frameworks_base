@@ -7,6 +7,7 @@ package com.android.internal.util.custom;
 
 import android.app.ActivityThread;
 import android.content.Context;
+import android.hardware.security.keymint.Algorithm;
 import android.provider.Settings;
 import android.util.Log;
 import android.util.Xml;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Manager class for handling keybox providers.
@@ -27,34 +29,87 @@ import java.util.Map;
 public final class KeyProviderManager {
     private static final String TAG = "KeyProviderManager";
 
+    private static final Object sCacheLock = new Object();
+    private static boolean sHasCachedProvider;
+    private static String sCachedXml;
+    private static IKeyboxProvider sCachedProvider;
+
     private KeyProviderManager() {}
 
     public static IKeyboxProvider getProvider() {
-        return new DefaultKeyboxProvider();
+        Context context = getApplicationContext();
+        if (context == null) {
+            Log.e(TAG, "Failed to get application context");
+            return new DefaultKeyboxProvider(null, null);
+        }
+
+        String xml = readXmlSetting(context);
+        synchronized (sCacheLock) {
+            if (sHasCachedProvider && Objects.equals(sCachedXml, xml)) {
+                return sCachedProvider;
+            }
+            IKeyboxProvider provider = new DefaultKeyboxProvider(context, xml);
+            sCachedXml = xml;
+            sCachedProvider = provider;
+            sHasCachedProvider = true;
+            return provider;
+        }
     }
 
     public static boolean isKeyboxAvailable() {
         return getProvider().hasKeybox();
     }
 
+    public static boolean isKeyboxAvailable(int algorithm) {
+        IKeyboxProvider provider = getProvider();
+        if (algorithm == Algorithm.EC) {
+            return provider.hasEcKeybox();
+        }
+        if (algorithm == Algorithm.RSA) {
+            return provider.hasRsaKeybox();
+        }
+        return false;
+    }
+
+    private static String readXmlSetting(Context ctx) {
+        try {
+            return Settings.Secure.getString(
+                    ctx.getContentResolver(), Settings.Secure.KEYBOX_DATA);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to read keybox XML setting", e);
+            return null;
+        }
+    }
+
+    private static Context getApplicationContext() {
+        try {
+            if (ActivityThread.currentApplication() != null) {
+                return ActivityThread.currentApplication().getApplicationContext();
+            }
+            if (ActivityThread.currentActivityThread() != null) {
+                return ActivityThread.currentActivityThread().getSystemContext();
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error getting application context", e);
+        }
+        return null;
+    }
+
     private static class DefaultKeyboxProvider implements IKeyboxProvider {
         private final Map<String, String> keyboxData = new HashMap<>();
 
-        private DefaultKeyboxProvider() {
-            Context context = getApplicationContext();
+        private DefaultKeyboxProvider(Context context, String xml) {
             if (context == null) {
-                Log.e(TAG, "Failed to get application context");
                 return;
             }
 
-            if (!loadFromXmlSetting(context)) {
+            if (!loadFromXmlSetting(xml)) {
                 loadFromConfigArray(context);
             }
         }
 
-        private boolean loadFromXmlSetting(Context ctx) {
+        private boolean loadFromXmlSetting(String xml) {
             try {
-                String xml = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.KEYBOX_DATA);
                 if (xml == null || xml.trim().isEmpty()) return false;
 
                 XmlPullParser p = Xml.newPullParser();
@@ -69,10 +124,9 @@ public final class KeyProviderManager {
                         String tag = p.getName();
                         switch (tag) {
                             case "NumberOfKeyboxes":
-                                p.next();
                                 numberOfKeyboxesChecked = true;
                                 try {
-                                    int count = Integer.parseInt(p.getText().trim());
+                                    int count = Integer.parseInt(p.nextText().trim());
                                     if (count != 1) {
                                         Log.w(TAG, "Invalid NumberOfKeyboxes: " + count);
                                         return false;
@@ -97,9 +151,9 @@ public final class KeyProviderManager {
                                     Log.w(TAG, "Unsupported PrivateKey format: " + format);
                                     return false;
                                 }
-                                p.next();
-                                if (currentAlg != null) {
-                                    keyboxData.put(currentAlg + ".PRIV", p.getText().trim());
+                                String text = p.nextText().trim();
+                                if (currentAlg != null && !text.isEmpty()) {
+                                    keyboxData.put(currentAlg + ".PRIV", text);
                                 }
                                 break;
                             }
@@ -110,10 +164,10 @@ public final class KeyProviderManager {
                                     Log.w(TAG, "Unsupported Certificate format: " + format);
                                     return false;
                                 }
-                                if (currentAlg != null) {
-                                    p.next();
+                                String text = p.nextText().trim();
+                                if (currentAlg != null && !text.isEmpty()) {
                                     certCount++;
-                                    keyboxData.put(currentAlg + ".CERT_" + certCount, p.getText().trim());
+                                    keyboxData.put(currentAlg + ".CERT_" + certCount, text);
                                 }
                                 break;
                             }
@@ -140,41 +194,42 @@ public final class KeyProviderManager {
         }
 
         private void loadFromConfigArray(Context ctx) {
-            for (String entry : ctx.getResources().getStringArray(R.array.config_certifiedKeybox)) {
+            keyboxData.clear();
+            String[] entries = ctx.getResources().getStringArray(R.array.config_certifiedKeybox);
+            if (entries.length == 0) {
+                return;
+            }
+
+            for (String entry : entries) {
                 String[] parts = entry.split(":", 2);
-                if (parts.length == 2) {
+                if (parts.length == 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
                     keyboxData.put(parts[0], parts[1]);
                 }
             }
 
-            if (!hasKeybox()) {
+            if (!keyboxData.isEmpty() && !hasKeybox()) {
                 Log.w(TAG, "Incomplete keybox provided by overlays");
             }
         }
 
-        private static Context getApplicationContext() {
-            try {
-                if (ActivityThread.currentApplication() != null) {
-                    return ActivityThread.currentApplication().getApplicationContext();
-                }
-                if (ActivityThread.currentActivityThread() != null) {
-                    return ActivityThread.currentActivityThread().getSystemContext();
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Error getting application context", e);
-            }
-            return null;
+        @Override
+        public boolean hasEcKeybox() {
+            return hasNonEmpty("EC.PRIV") && hasNonEmpty("EC.CERT_1");
+        }
+
+        @Override
+        public boolean hasRsaKeybox() {
+            return hasNonEmpty("RSA.PRIV") && hasNonEmpty("RSA.CERT_1");
         }
 
         @Override
         public boolean hasKeybox() {
-            if (!keyboxData.containsKey("EC.PRIV") || !keyboxData.containsKey("RSA.PRIV")) {
-                return false;
-            }
-            if (!keyboxData.containsKey("EC.CERT_1") || !keyboxData.containsKey("RSA.CERT_1")) {
-                return false;
-            }
-            return true;
+            return hasEcKeybox() || hasRsaKeybox();
+        }
+
+        private boolean hasNonEmpty(String key) {
+            String value = keyboxData.get(key);
+            return value != null && !value.isEmpty();
         }
 
         @Override

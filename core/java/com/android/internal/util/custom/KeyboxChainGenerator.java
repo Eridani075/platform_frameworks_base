@@ -13,6 +13,7 @@ import android.content.pm.Signature;
 import android.hardware.security.keymint.Algorithm;
 import android.hardware.security.keymint.EcCurve;
 import android.hardware.security.keymint.KeyParameter;
+import android.hardware.security.keymint.KeyPurpose;
 import android.hardware.security.keymint.Tag;
 import com.android.internal.security.keybox.KeyboxKeyParameters;
 import android.os.Binder;
@@ -118,6 +119,10 @@ public final class KeyboxChainGenerator {
 
     public static GeneratedKeyMaterial generateKeyMaterial(int uid, KeyDescriptor descriptor,
             KeyGenParameters params, byte[] entropy) {
+        if (!KeyProviderManager.isKeyboxAvailable(params.algorithm)) {
+            dlog("No keybox available for algorithm: " + params.algorithm);
+            return null;
+        }
         dlog("Requested KeyPair with alias: " + descriptor.alias);
         int size = params.keySize;
         KeyPair kp;
@@ -134,6 +139,9 @@ public final class KeyboxChainGenerator {
             }
 
             List<Certificate> chain = buildCertificateChain(uid, descriptor, params, kp.getPublic());
+            if (chain == null || chain.isEmpty()) {
+                return null;
+            }
             dlog("Successfully generated X500 Cert for alias: " + descriptor.alias);
             return new GeneratedKeyMaterial(kp, chain);
         } catch (Throwable t) {
@@ -144,12 +152,15 @@ public final class KeyboxChainGenerator {
 
     private static List<Certificate> buildCertificateChain(int uid, KeyDescriptor descriptor,
             KeyGenParameters params, PublicKey publicKey) throws Exception {
+        if (!KeyProviderManager.isKeyboxAvailable(params.algorithm)) {
+            dlog("No keybox available for algorithm: " + params.algorithm);
+            return null;
+        }
+        final String keyAlgorithm = Objects.equals(params.algorithm, Algorithm.EC)
+                ? KeyProperties.KEY_ALGORITHM_EC
+                : KeyProperties.KEY_ALGORITHM_RSA;
         X509v3CertificateBuilder certBuilder = new X509v3CertificateBuilder(
-                KeyboxUtils.getCertificateHolder(
-                        Objects.equals(params.algorithm, Algorithm.EC)
-                                ? KeyProperties.KEY_ALGORITHM_EC
-                                : KeyProperties.KEY_ALGORITHM_RSA
-                ).getSubject(),
+                KeyboxUtils.getCertificateHolder(keyAlgorithm).getSubject(),
                 params.certificateSerial,
                 new Time(params.certificateNotBefore),
                 new Time(params.certificateNotAfter),
@@ -157,9 +168,13 @@ public final class KeyboxChainGenerator {
                 SubjectPublicKeyInfo.getInstance(ASN1Sequence.getInstance(publicKey.getEncoded()))
         );
 
-        KeyUsage keyUsage = new KeyUsage(KeyUsage.keyCertSign);
+        KeyUsage keyUsage = buildKeyUsage(params);
         certBuilder.addExtension(Extension.keyUsage, true, keyUsage);
-        certBuilder.addExtension(createExtension(params, uid));
+        Extension attestationExtension = createExtension(params, uid);
+        if (attestationExtension == null) {
+            return null;
+        }
+        certBuilder.addExtension(attestationExtension);
 
         ContentSigner contentSigner;
         if (Objects.equals(params.algorithm, Algorithm.EC)) {
@@ -171,9 +186,34 @@ public final class KeyboxChainGenerator {
         }
         X509CertificateHolder certHolder = certBuilder.build(contentSigner);
         Certificate leaf = KeyboxUtils.getCertificateFromHolder(certHolder);
-        List<Certificate> chain = KeyboxUtils.getCertificateChain(leaf.getPublicKey().getAlgorithm());
+        List<Certificate> chain = KeyboxUtils.getCertificateChain(keyAlgorithm);
         chain.add(0, leaf);
         return chain;
+    }
+
+    private static KeyUsage buildKeyUsage(KeyGenParameters params) {
+        int usage = 0;
+        if (params.purpose != null) {
+            for (int purpose : params.purpose) {
+                switch (purpose) {
+                    case KeyPurpose.SIGN, KeyPurpose.VERIFY -> usage |= KeyUsage.digitalSignature;
+                    case KeyPurpose.ENCRYPT, KeyPurpose.DECRYPT -> {
+                        if (params.algorithm == Algorithm.RSA) {
+                            usage |= KeyUsage.keyEncipherment;
+                        } else {
+                            usage |= KeyUsage.dataEncipherment;
+                        }
+                    }
+                    case KeyPurpose.WRAP_KEY -> usage |= KeyUsage.keyEncipherment;
+                    case KeyPurpose.AGREE_KEY -> usage |= KeyUsage.keyAgreement;
+                    case KeyPurpose.ATTEST_KEY -> usage |= KeyUsage.keyCertSign;
+                }
+            }
+        }
+        if (usage == 0) {
+            usage = KeyUsage.digitalSignature;
+        }
+        return new KeyUsage(usage);
     }
 
     private static ASN1Encodable[] fromIntList(List<Integer> list) {
@@ -227,31 +267,45 @@ public final class KeyboxChainGenerator {
             var vendorPatchLevel = new DERTaggedObject(true, 718, AvendorPatchLevel);
             var bootPatchLevel = new DERTaggedObject(true, 719, AbootPatchlevel);
 
-            ASN1Encodable[] teeEnforcedEncodables;
+            List<ASN1Encodable> teeEnforcedList = new ArrayList<>();
+            teeEnforcedList.add(purpose);
+            teeEnforcedList.add(algorithm);
+            teeEnforcedList.add(keySize);
+            teeEnforcedList.add(digest);
+            if (params.algorithm == Algorithm.EC) {
+                teeEnforcedList.add(ecCurve);
+            }
+            teeEnforcedList.add(noAuthRequired);
+            teeEnforcedList.add(origin);
+            teeEnforcedList.add(rootOfTrust);
+            teeEnforcedList.add(osVersion);
+            teeEnforcedList.add(osPatchLevel);
 
-            // Support device properties attestation
-            if (params.brand != null) {
-                var Abrand = new DEROctetString(params.brand);
-                var Adevice = new DEROctetString(params.device);
-                var Aproduct = new DEROctetString(params.product);
-                var Amanufacturer = new DEROctetString(params.manufacturer);
-                var Amodel = new DEROctetString(params.model);
-                var brand = new DERTaggedObject(true, 710, Abrand);
-                var device = new DERTaggedObject(true, 711, Adevice);
-                var product = new DERTaggedObject(true, 712, Aproduct);
-                var manufacturer = new DERTaggedObject(true, 716, Amanufacturer);
-                var model = new DERTaggedObject(true, 717, Amodel);
-
-                teeEnforcedEncodables = new ASN1Encodable[]{purpose, algorithm, keySize, digest, ecCurve,
-                        noAuthRequired, origin, rootOfTrust, osVersion, osPatchLevel, vendorPatchLevel,
-                        bootPatchLevel, brand, device, product, manufacturer, model};
-            } else {
-                teeEnforcedEncodables = new ASN1Encodable[]{purpose, algorithm, keySize, digest, ecCurve,
-                        noAuthRequired, origin, rootOfTrust, osVersion, osPatchLevel, vendorPatchLevel,
-                        bootPatchLevel};
+            // Support device properties attestation (tags 710..717 must precede 718/719)
+            if (hasBytes(params.brand)) {
+                teeEnforcedList.add(new DERTaggedObject(true, 710, new DEROctetString(params.brand)));
+            }
+            if (hasBytes(params.device)) {
+                teeEnforcedList.add(new DERTaggedObject(true, 711, new DEROctetString(params.device)));
+            }
+            if (hasBytes(params.product)) {
+                teeEnforcedList.add(new DERTaggedObject(true, 712, new DEROctetString(params.product)));
+            }
+            if (hasBytes(params.manufacturer)) {
+                teeEnforcedList.add(
+                        new DERTaggedObject(true, 716, new DEROctetString(params.manufacturer)));
+            }
+            if (hasBytes(params.model)) {
+                teeEnforcedList.add(new DERTaggedObject(true, 717, new DEROctetString(params.model)));
             }
 
-            ASN1Encodable[] softwareEnforced = {applicationID, creationDateTime};
+            teeEnforcedList.add(vendorPatchLevel);
+            teeEnforcedList.add(bootPatchLevel);
+
+            ASN1Encodable[] teeEnforcedEncodables = teeEnforcedList.toArray(new ASN1Encodable[0]);
+
+            // AuthorizationList tags must be in ascending order (701 before 709)
+            ASN1Encodable[] softwareEnforced = {creationDateTime, applicationID};
 
             ASN1OctetString keyDescriptionOctetStr = getAsn1OctetString(teeEnforcedEncodables, softwareEnforced, params);
 
@@ -304,7 +358,9 @@ public final class KeyboxChainGenerator {
         ASN1Enumerated attestationSecurityLevel = new ASN1Enumerated(1);
         ASN1Integer keymasterVersion = new ASN1Integer(100);
         ASN1Enumerated keymasterSecurityLevel = new ASN1Enumerated(1);
-        ASN1OctetString attestationChallenge = new DEROctetString(params.attestationChallenge);
+        byte[] challenge = params.attestationChallenge != null
+                ? params.attestationChallenge : new byte[0];
+        ASN1OctetString attestationChallenge = new DEROctetString(challenge);
         ASN1OctetString uniqueId = new DEROctetString("".getBytes());
         ASN1Encodable softwareEnforced = new DERSequence(softwareEnforcedEncodables);
         ASN1Sequence teeEnforced = new DERSequence(teeEnforcedEncodables);
@@ -424,7 +480,20 @@ public final class KeyboxChainGenerator {
         }
     }
 
+    private static boolean hasBytes(byte[] bytes) {
+        return bytes != null && bytes.length > 0;
+    }
+
+    private static byte[] nonEmptyBytes(byte[] bytes) {
+        return hasBytes(bytes) ? bytes : null;
+    }
+
     public static class KeyGenParameters {
+        private static final long DEFAULT_CERT_NOT_BEFORE_MS = 0L; // Jan 1 1970
+        private static final long DEFAULT_CERT_NOT_AFTER_MS = 2461449600000L; // Jan 1 2048
+        private static final X500Name DEFAULT_CERT_SUBJECT =
+                new X500Name("CN=Android Keystore Key");
+
         public int keySize;
         public int algorithm;
         public BigInteger certificateSerial;
@@ -453,11 +522,20 @@ public final class KeyboxChainGenerator {
                 switch (kp.tag) {
                     case Tag.KEY_SIZE -> keySize = kp.value.getInteger();
                     case Tag.ALGORITHM -> algorithm = kp.value.getAlgorithm();
-                    case Tag.CERTIFICATE_SERIAL -> certificateSerial = new BigInteger(kp.value.getBlob());
+                    case Tag.CERTIFICATE_SERIAL -> {
+                        byte[] serial = kp.value.getBlob();
+                        if (hasBytes(serial)) {
+                            certificateSerial = new BigInteger(serial);
+                        }
+                    }
                     case Tag.CERTIFICATE_NOT_BEFORE -> certificateNotBefore = new Date(kp.value.getDateTime());
                     case Tag.CERTIFICATE_NOT_AFTER -> certificateNotAfter = new Date(kp.value.getDateTime());
-                    case Tag.CERTIFICATE_SUBJECT -> certificateSubject =
-                            new X500Name(new X500Principal(kp.value.getBlob()).getName());
+                    case Tag.CERTIFICATE_SUBJECT -> {
+                        byte[] subject = kp.value.getBlob();
+                        if (hasBytes(subject)) {
+                            certificateSubject = new X500Name(new X500Principal(subject).getName());
+                        }
+                    }
                     case Tag.RSA_PUBLIC_EXPONENT -> rsaPublicExponent = BigInteger.valueOf(kp.value.getLongInteger());
                     case Tag.EC_CURVE -> {
                         ecCurve = kp.value.getEcCurve();
@@ -470,28 +548,29 @@ public final class KeyboxChainGenerator {
                         digest.add(kp.value.getDigest());
                     }
                     case Tag.ATTESTATION_CHALLENGE -> attestationChallenge = kp.value.getBlob();
-                    case Tag.ATTESTATION_ID_BRAND -> brand = kp.value.getBlob();
-                    case Tag.ATTESTATION_ID_DEVICE -> device = kp.value.getBlob();
-                    case Tag.ATTESTATION_ID_PRODUCT -> product = kp.value.getBlob();
-                    case Tag.ATTESTATION_ID_MANUFACTURER -> manufacturer = kp.value.getBlob();
-                    case Tag.ATTESTATION_ID_MODEL -> model = kp.value.getBlob();
+                    case Tag.ATTESTATION_ID_BRAND -> brand = nonEmptyBytes(kp.value.getBlob());
+                    case Tag.ATTESTATION_ID_DEVICE -> device = nonEmptyBytes(kp.value.getBlob());
+                    case Tag.ATTESTATION_ID_PRODUCT -> product = nonEmptyBytes(kp.value.getBlob());
+                    case Tag.ATTESTATION_ID_MANUFACTURER -> manufacturer = nonEmptyBytes(kp.value.getBlob());
+                    case Tag.ATTESTATION_ID_MODEL -> model = nonEmptyBytes(kp.value.getBlob());
                     case Tag.HARDWARE_TYPE -> securityLevel = kp.value.getSecurityLevel();
                 }
             }
+            applyDefaults();
         }
 
         public KeyGenParameters(KeyboxKeyParameters params) {
             keySize = params.keySize;
             algorithm = params.algorithm;
-            certificateSerial = params.certificateSerial != null
-                    && params.certificateSerial.length > 0
+            certificateSerial = hasBytes(params.certificateSerial)
                     ? new BigInteger(params.certificateSerial) : null;
             certificateNotBefore = new Date(params.certificateNotBefore);
-            certificateNotAfter = new Date(params.certificateNotAfter);
-            certificateSubject = params.certificateSubject != null
-                    && params.certificateSubject.length > 0
+            certificateNotAfter = params.certificateNotAfter > 0
+                    ? new Date(params.certificateNotAfter) : null;
+            certificateSubject = hasBytes(params.certificateSubject)
                     ? new X500Name(new X500Principal(params.certificateSubject).getName()) : null;
-            rsaPublicExponent = BigInteger.valueOf(params.rsaPublicExponent);
+            rsaPublicExponent = params.rsaPublicExponent > 0
+                    ? BigInteger.valueOf(params.rsaPublicExponent) : null;
             ecCurve = params.ecCurve;
             ecCurveName = (params.ecCurveName != null && !params.ecCurveName.isEmpty())
                     ? params.ecCurveName
@@ -507,12 +586,62 @@ public final class KeyboxChainGenerator {
                 }
             }
             attestationChallenge = params.attestationChallenge;
-            brand = params.brand;
-            device = params.device;
-            product = params.product;
-            manufacturer = params.manufacturer;
-            model = params.model;
+            brand = nonEmptyBytes(params.brand);
+            device = nonEmptyBytes(params.device);
+            product = nonEmptyBytes(params.product);
+            manufacturer = nonEmptyBytes(params.manufacturer);
+            model = nonEmptyBytes(params.model);
             securityLevel = params.securityLevel;
+            applyDefaults();
+        }
+
+        private void applyDefaults() {
+            if (certificateSerial == null) {
+                certificateSerial = BigInteger.ONE;
+            }
+            if (certificateSubject == null) {
+                certificateSubject = DEFAULT_CERT_SUBJECT;
+            }
+            if (certificateNotBefore == null) {
+                certificateNotBefore = new Date(DEFAULT_CERT_NOT_BEFORE_MS);
+            }
+            if (certificateNotAfter == null) {
+                certificateNotAfter = new Date(DEFAULT_CERT_NOT_AFTER_MS);
+            }
+            if (algorithm == Algorithm.RSA) {
+                if (keySize <= 0) {
+                    keySize = 2048;
+                }
+                if (rsaPublicExponent == null || rsaPublicExponent.signum() <= 0) {
+                    rsaPublicExponent = RSAKeyGenParameterSpec.F4;
+                }
+            } else if (algorithm == Algorithm.EC) {
+                if (ecCurveName == null || ecCurveName.isEmpty()) {
+                    ecCurve = getEcCurveForKeySize(keySize);
+                    ecCurveName = getEcCurveName(ecCurve);
+                }
+                if (keySize <= 0) {
+                    keySize = getKeySizeForEcCurve(ecCurve);
+                }
+            }
+        }
+
+        private static int getEcCurveForKeySize(int size) {
+            return switch (size) {
+                case 224 -> EcCurve.P_224;
+                case 384 -> EcCurve.P_384;
+                case 521 -> EcCurve.P_521;
+                default -> EcCurve.P_256;
+            };
+        }
+
+        private static int getKeySizeForEcCurve(int curve) {
+            return switch (curve) {
+                case EcCurve.P_224 -> 224;
+                case EcCurve.P_384 -> 384;
+                case EcCurve.P_521 -> 521;
+                default -> 256;
+            };
         }
 
         private static String getEcCurveName(int curve) {

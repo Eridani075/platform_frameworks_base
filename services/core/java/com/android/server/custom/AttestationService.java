@@ -29,6 +29,7 @@ import com.android.internal.security.keybox.KeyboxKeyParameters;
 import android.system.keystore2.KeyDescriptor;
 
 import com.android.internal.util.custom.CustomUtils;
+import com.android.internal.util.custom.KeyProviderManager;
 import com.android.internal.util.custom.KeyboxChainGenerator;
 import com.android.internal.util.custom.KeyboxChainGenerator.KeyGenParameters;
 import com.android.internal.util.custom.KeyboxUtils;
@@ -231,6 +232,9 @@ public final class AttestationService extends SystemService {
         @Override
         public boolean shouldUseKeybox(int targetUid) {
             enforcePermission();
+            if (!KeyProviderManager.isKeyboxAvailable()) {
+                return false;
+            }
             Context userContext = mContext.createContextAsUser(
                     UserHandle.of(UserHandle.getUserId(targetUid)), 0);
             String excluded = Settings.Secure.getString(
@@ -253,6 +257,9 @@ public final class AttestationService extends SystemService {
                 int domain, long nspace,
                 KeyboxKeyParameters params, byte[] leafCertificate) {
             enforcePermission();
+            if (params == null || !KeyProviderManager.isKeyboxAvailable(params.algorithm)) {
+                return emptyCertificates();
+            }
             try {
                 KeyGenParameters keyGenParams = new KeyGenParameters(params);
                 KeyDescriptor descriptor = buildDescriptor(alias, domain, nspace);
@@ -274,6 +281,9 @@ public final class AttestationService extends SystemService {
         public AttestationCertificates generateSoftwareKey(int targetUid, String alias,
                 int domain, long nspace, KeyboxKeyParameters params, byte[] entropy) {
             enforcePermission();
+            if (params == null || !KeyProviderManager.isKeyboxAvailable(params.algorithm)) {
+                return emptyCertificates();
+            }
             try {
                 KeyGenParameters keyGenParams = new KeyGenParameters(params);
                 KeyDescriptor descriptor = buildDescriptor(alias, domain, nspace);

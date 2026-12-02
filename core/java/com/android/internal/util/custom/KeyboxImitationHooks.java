@@ -57,6 +57,10 @@ public class KeyboxImitationHooks {
             return null;
         }
 
+        if (!KeyProviderManager.isKeyboxAvailable(params.algorithm)) {
+            return null;
+        }
+
         int uid = Binder.getCallingUid();
         try {
             GeneratedKeyMaterial keyMaterial = KeyboxChainGenerator.generateKeyMaterial(uid,
