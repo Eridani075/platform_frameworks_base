@@ -29,6 +29,7 @@ import android.os.Binder;
 import android.os.Environment;
 import android.os.Process;
 import android.os.SystemProperties;
+import android.os.UserHandle;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
@@ -36,6 +37,7 @@ import android.util.Log;
 import com.android.internal.R;
 import com.android.internal.util.custom.KeyProviderManager;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -44,13 +46,16 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.util.ArrayList;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.Iterator;
-import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+
+import sun.misc.Unsafe;
 
 /**
  * @hide
@@ -115,7 +120,6 @@ public class PropImitationHooks {
         "PIXEL_2025_MIDYEAR_EXPERIENCE"
     );
 
-    private static volatile List<String> sCertifiedProps = new ArrayList<>();
     private static volatile String sStockFp, sNetflixModel;
 
     private static volatile String sProcessName;
@@ -167,22 +171,223 @@ public class PropImitationHooks {
         }
     }
 
-    private static void setPropValue(String key, String value) {
-        try {
-            dlog("Setting prop " + key + " to " + value.toString());
-            Class clazz = Build.class;
-            if (key.startsWith("VERSION.")) {
-                clazz = Build.VERSION.class;
-                key = key.substring(8);
+    private static boolean isIgnoredPifKey(String key) {
+        return key.regionMatches(true, 0, "spoof", 0, 5)
+                || key.startsWith("*")
+                || key.startsWith("//")
+                || "DEBUG".equals(key)
+                || "VERBOSE_LOGS".equals(key);
+    }
+
+    private static Field resolveBuildField(String key) throws NoSuchFieldException {
+        String fieldName = key;
+        if (fieldName.startsWith("Build.")) {
+            fieldName = fieldName.substring("Build.".length());
+        }
+        if (fieldName.startsWith("VERSION.")) {
+            String versionKey = fieldName.substring("VERSION.".length());
+            if ("FIRST_API_LEVEL".equals(versionKey)) {
+                versionKey = "DEVICE_INITIAL_SDK_INT";
             }
-            Field field = clazz.getDeclaredField(key);
-            field.setAccessible(true);
-            // Cast the value to int if it's an integer field, otherwise string.
-            field.set(null, field.getType().equals(Integer.TYPE) ? Integer.parseInt(value) : value);
-            field.setAccessible(false);
+            return Build.VERSION.class.getDeclaredField(versionKey);
+        }
+        if ("FIRST_API_LEVEL".equals(fieldName)) {
+            return Build.VERSION.class.getDeclaredField("DEVICE_INITIAL_SDK_INT");
+        }
+        try {
+            return Build.class.getDeclaredField(fieldName);
+        } catch (NoSuchFieldException e) {
+            return Build.VERSION.class.getDeclaredField(fieldName);
+        }
+    }
+
+    private static Object parseFieldValue(Field field, String value) {
+        Class<?> type = field.getType();
+        if (type == String.class) {
+            return value;
+        } else if (type == Integer.TYPE) {
+            return Integer.parseInt(value);
+        } else if (type == Long.TYPE) {
+            return Long.parseLong(value);
+        } else if (type == Boolean.TYPE) {
+            return Boolean.parseBoolean(value);
+        }
+        return null;
+    }
+
+    private static final class UnsafeFieldWriter {
+        private static final Unsafe sUnsafe;
+        private static final Method sFieldGetOffset;
+        private static final Method sPutObjectVolatile;
+        private static final Method sPutIntVolatile;
+        private static final Method sPutLongVolatile;
+        private static final Method sFullFence;
+
+        static {
+            Unsafe unsafe = null;
+            Method fieldGetOffset = null;
+            Method putObjectVolatile = null;
+            Method putIntVolatile = null;
+            Method putLongVolatile = null;
+            Method fullFence = null;
+            try {
+                unsafe = Unsafe.getUnsafe();
+                fieldGetOffset = Field.class.getMethod("getOffset");
+                Class<Unsafe> unsafeClass = Unsafe.class;
+                putObjectVolatile = unsafeClass.getMethod(
+                        "putObjectVolatile", Object.class, long.class, Object.class);
+                putIntVolatile = unsafeClass.getMethod(
+                        "putIntVolatile", Object.class, long.class, int.class);
+                putLongVolatile = unsafeClass.getMethod(
+                        "putLongVolatile", Object.class, long.class, long.class);
+                fullFence = unsafeClass.getMethod("fullFence");
+            } catch (Throwable t) {
+                Log.w(TAG, "Failed to initialize sun.misc.Unsafe; falling back to reflection", t);
+                unsafe = null;
+            }
+            sUnsafe = unsafe;
+            sFieldGetOffset = fieldGetOffset;
+            sPutObjectVolatile = putObjectVolatile;
+            sPutIntVolatile = putIntVolatile;
+            sPutLongVolatile = putLongVolatile;
+            sFullFence = fullFence;
+        }
+
+        static boolean setStaticField(Field field, Object parsedValue) throws Exception {
+            if (sUnsafe == null) {
+                return false;
+            }
+            Class<?> declaringClass = field.getDeclaringClass();
+            Class.forName(declaringClass.getName(), true, declaringClass.getClassLoader());
+            long offset = ((Integer) sFieldGetOffset.invoke(field)).longValue();
+            Class<?> type = field.getType();
+            if (type == Integer.TYPE) {
+                sPutIntVolatile.invoke(sUnsafe, declaringClass, offset, (Integer) parsedValue);
+            } else if (type == Long.TYPE) {
+                sPutLongVolatile.invoke(sUnsafe, declaringClass, offset, (Long) parsedValue);
+            } else if (type == Boolean.TYPE) {
+                sUnsafe.putBoolean(declaringClass, offset, (Boolean) parsedValue);
+                sFullFence.invoke(sUnsafe);
+            } else {
+                sPutObjectVolatile.invoke(sUnsafe, declaringClass, offset, parsedValue);
+            }
+            return true;
+        }
+    }
+
+    private static void setPropValue(String key, String value) {
+        if (TextUtils.isEmpty(key) || TextUtils.isEmpty(value)) {
+            dlog("Skipping empty prop key or value: " + key);
+            return;
+        }
+        if (isIgnoredPifKey(key)) {
+            dlog("Skipping non-Build PIF key: " + key);
+            return;
+        }
+        try {
+            Field field = resolveBuildField(key);
+            if (!Modifier.isStatic(field.getModifiers())) {
+                Log.w(TAG, "Skipping non-static field for prop " + key);
+                return;
+            }
+            Object parsedValue = parseFieldValue(field, value);
+            if (parsedValue == null) {
+                Log.w(TAG, "Unsupported field type " + field.getType().getName()
+                        + " for prop " + key);
+                return;
+            }
+            dlog("Setting prop " + key + " to " + parsedValue);
+            if (!UnsafeFieldWriter.setStaticField(field, parsedValue)) {
+                field.setAccessible(true);
+                try {
+                    field.set(null, parsedValue);
+                } finally {
+                    field.setAccessible(false);
+                }
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to set prop " + key, e);
         }
+    }
+
+    private static boolean hasValidBuildField(String key, String value) {
+        if (TextUtils.isEmpty(key) || TextUtils.isEmpty(value) || isIgnoredPifKey(key)) {
+            return false;
+        }
+        try {
+            Field field = resolveBuildField(key);
+            return Modifier.isStatic(field.getModifiers())
+                    && parseFieldValue(field, value) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static Map<String, String> parseCertifiedPropsJson(String rawJson, String source) {
+        if (TextUtils.isEmpty(rawJson)) {
+            return null;
+        }
+        try {
+            JSONObject parsedProps = new JSONObject(rawJson);
+            Map<String, String> props = new LinkedHashMap<>();
+            boolean hasValidProp = false;
+            Iterator<String> keys = parsedProps.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (parsedProps.isNull(key)) {
+                    continue;
+                }
+                Object rawValue = parsedProps.opt(key);
+                if (rawValue == null || rawValue instanceof JSONObject
+                        || rawValue instanceof JSONArray) {
+                    continue;
+                }
+                String value = String.valueOf(rawValue);
+                props.put(key, value);
+                if (!hasValidProp && hasValidBuildField(key, value)) {
+                    hasValidProp = true;
+                }
+            }
+            if (hasValidProp) {
+                dlog("Parsed certified props from " + source);
+                return props;
+            }
+            Log.w(TAG, "Ignoring " + source + " with no valid Build properties");
+        } catch (JSONException e) {
+            Log.e(TAG, "Error parsing JSON data from " + source, e);
+        }
+        return null;
+    }
+
+    private static Map<String, String> loadCertifiedProps(Context context) {
+        Map<String, String> props = parseCertifiedPropsJson(
+                Settings.Secure.getString(context.getContentResolver(), Settings.Secure.PIF_DATA),
+                Settings.Secure.PIF_DATA);
+        if (props != null) {
+            return props;
+        }
+
+        props = parseCertifiedPropsJson(
+                Settings.Secure.getString(context.getContentResolver(), Settings.Secure.FETCHED_PIF),
+                Settings.Secure.FETCHED_PIF);
+        if (props != null) {
+            return props;
+        }
+
+        dlog("Parsing props locally as fallback");
+        Map<String, String> fallbackProps = new LinkedHashMap<>();
+        String[] entries = context.getResources().getStringArray(
+                R.array.config_certifiedBuildProperties);
+        for (String entry : entries) {
+            // Each entry must be of the format FIELD:value
+            final String[] fieldAndProp = entry.split(":", 2);
+            if (fieldAndProp.length != 2) {
+                Log.e(TAG, "Invalid entry in certified props: " + entry);
+                continue;
+            }
+            fallbackProps.put(fieldAndProp[0], fieldAndProp[1]);
+        }
+        return fallbackProps;
     }
 
     private static void setPlayIntegrityProps(Context context) {
@@ -197,33 +402,15 @@ public class PropImitationHooks {
             return;
         }
 
-        String savedProps = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.PIF_DATA);
-        if (savedProps == null || TextUtils.isEmpty(savedProps)) {
-            savedProps = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.FETCHED_PIF);
-        }
-
-        if (savedProps == null || TextUtils.isEmpty(savedProps)) {
-            dlog("Parsing props locally - fetched pif / user provided pif unavailable");
-            sCertifiedProps = Arrays.asList(context.getResources().getStringArray(R.array.config_certifiedBuildProperties));
-        } else {
-            dlog("Parsing props fetched / provided by user");
-            try {
-                JSONObject parsedProps = new JSONObject(savedProps);
-                Iterator<String> keys = parsedProps.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    String value = parsedProps.getString(key);
-                    sCertifiedProps.add(key + ":" + value);
-                }
-            } catch (JSONException e) {
-                Log.e(TAG, "Error parsing JSON data", e);
-                dlog("Parsing props locally as fallback");
-                sCertifiedProps = Arrays.asList(context.getResources().getStringArray(R.array.config_certifiedBuildProperties));
-            }
-        }
-
-        if (sCertifiedProps.isEmpty()) {
+        final Map<String, String> certifiedProps = loadCertifiedProps(context);
+        if (certifiedProps.isEmpty()) {
             dlog("Certified props are not set");
+            return;
+        }
+
+        if (!sIsGms) {
+            dlog("Spoofing build for Finsky");
+            setCertifiedProps(certifiedProps);
             return;
         }
 
@@ -241,10 +428,10 @@ public class PropImitationHooks {
         };
 
         if (!was) {
-            dlog("Spoofing build for GMS / Finsky");
-            setCertifiedProps();
+            dlog("Spoofing build for GMS");
+            setCertifiedProps(certifiedProps);
         } else {
-            dlog("Skip spoofing build for GMS / Finsky, because GmsAddAccountActivityOnTop");
+            dlog("Skip spoofing build for GMS, because GmsAddAccountActivityOnTop");
         }
 
         try {
@@ -254,16 +441,8 @@ public class PropImitationHooks {
         }
     }
 
-    private static void setCertifiedProps() {
-        for (String entry : sCertifiedProps) {
-            // Each entry must be of the format FIELD:value
-            final String[] fieldAndProp = entry.split(":", 2);
-            if (fieldAndProp.length != 2) {
-                Log.e(TAG, "Invalid entry in certified props: " + entry);
-                continue;
-            }
-            setPropValue(fieldAndProp[0], fieldAndProp[1]);
-        }
+    private static void setCertifiedProps(Map<String, String> certifiedProps) {
+        certifiedProps.forEach(PropImitationHooks::setPropValue);
     }
 
     private static String readFromFile(File file) {
@@ -303,12 +482,16 @@ public class PropImitationHooks {
         // GMS doesn't have MANAGE_ACTIVITY_TASKS permission
         final int callingUid = Binder.getCallingUid();
         final int gmsUid;
+        final long ident = Binder.clearCallingIdentity();
         try {
-            gmsUid = context.getPackageManager().getApplicationInfo(PACKAGE_GMS, 0).uid;
+            gmsUid = context.getPackageManager().getPackageUidAsUser(
+                    PACKAGE_GMS, UserHandle.USER_SYSTEM);
             dlog("shouldBypassTaskPermission: gmsUid:" + gmsUid + " callingUid:" + callingUid);
         } catch (Exception e) {
             Log.e(TAG, "shouldBypassTaskPermission: unable to get gms uid", e);
             return false;
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
         return gmsUid == callingUid;
     }
